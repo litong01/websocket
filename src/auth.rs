@@ -5,6 +5,7 @@ use jsonwebtoken::{decode, decode_header, Validation};
 use jwks::Jwks;
 use serde::Deserialize;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tracing::instrument;
 
@@ -95,5 +96,133 @@ impl KindeValidator {
         let data = decode::<KindeClaims>(token, &jwk.decoding_key, &validation)
             .map_err(|e| anyhow!("JWT validation failed: {}", e))?;
         Ok(data.claims)
+    }
+}
+
+#[derive(Clone)]
+struct CachedM2mToken {
+    access_token: String,
+    expires_at: Instant,
+}
+
+#[derive(Deserialize)]
+struct M2mTokenResponse {
+    access_token: String,
+    expires_in: u64,
+}
+
+/// Client for the Kinde Management API using OAuth2 M2M (client_credentials) tokens.
+pub struct KindeManagementClient {
+    base_url: String,
+    client_id: String,
+    client_secret: String,
+    http: reqwest::Client,
+    cached_token: Arc<RwLock<Option<CachedM2mToken>>>,
+}
+
+impl KindeManagementClient {
+    pub fn new(kinde_domain: &str, client_id: String, client_secret: String) -> Self {
+        let domain = kinde_domain.trim_end_matches(".kinde.com");
+        let base_url = format!("https://{}.kinde.com", domain);
+        Self {
+            base_url,
+            client_id,
+            client_secret,
+            http: reqwest::Client::new(),
+            cached_token: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    async fn get_m2m_token(&self) -> Result<String> {
+        {
+            let guard = self.cached_token.read().await;
+            if let Some(ref cached) = *guard {
+                if Instant::now() < cached.expires_at {
+                    return Ok(cached.access_token.clone());
+                }
+            }
+        }
+
+        let token_url = format!("{}/oauth2/token", self.base_url);
+        let audience = format!("{}/api", self.base_url);
+        let resp = self
+            .http
+            .post(&token_url)
+            .form(&[
+                ("grant_type", "client_credentials"),
+                ("client_id", self.client_id.as_str()),
+                ("client_secret", self.client_secret.as_str()),
+                ("audience", audience.as_str()),
+                ("scope", "delete:users"),
+            ])
+            .send()
+            .await
+            .map_err(|e| anyhow!("failed to request Kinde M2M token: {}", e))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!(
+                "Kinde M2M token request failed ({}): {}",
+                status,
+                body
+            ));
+        }
+
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| anyhow!("failed to read Kinde M2M token response: {}", e))?;
+        let parsed: M2mTokenResponse = serde_json::from_str(&body)
+            .map_err(|e| anyhow!("invalid Kinde M2M token response: {}", e))?;
+
+        let ttl = Duration::from_secs(parsed.expires_in.saturating_sub(60));
+        let token = parsed.access_token;
+        let mut guard = self.cached_token.write().await;
+        *guard = Some(CachedM2mToken {
+            access_token: token.clone(),
+            expires_at: Instant::now() + ttl,
+        });
+        Ok(token)
+    }
+
+    async fn send_delete_user(&self, token: &str, user_id: &str) -> Result<reqwest::Response> {
+        let url = format!("{}/api/v1/user", self.base_url);
+        self.http
+            .delete(&url)
+            .query(&[("id", user_id), ("is_delete_profile", "true")])
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|e| anyhow!("Kinde delete user request failed: {}", e))
+    }
+
+    /// Delete a Kinde user and their profile via the Management API.
+    #[instrument(skip(self))]
+    pub async fn delete_user(&self, user_id: &str) -> Result<()> {
+        let token = self.get_m2m_token().await?;
+        let mut resp = self.send_delete_user(&token, user_id).await?;
+
+        // If the cached M2M token was rejected, clear it and retry once.
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            {
+                let mut guard = self.cached_token.write().await;
+                *guard = None;
+            }
+            let fresh_token = self.get_m2m_token().await?;
+            resp = self.send_delete_user(&fresh_token, user_id).await?;
+        }
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(anyhow!(
+                "Kinde delete user failed ({}): {}",
+                status,
+                body
+            ));
+        }
+
+        Ok(())
     }
 }
